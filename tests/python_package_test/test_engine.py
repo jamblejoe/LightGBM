@@ -3333,6 +3333,130 @@ def test_multiclass_custom_eval(use_weight):
         np.testing.assert_allclose(value, eval_result[key][metric][-1])
 
 
+def test_train_keep_training_booster_controls_state_of_returned_booster(rng_fixed_seed):
+    # With keep_training_booster=False (the default), train() returns a Booster that has been
+    # round-tripped through a model string and no longer references any Datasets.
+    #
+    # Train the same model with keep_training_booster=True to get the state "before" that
+    # conversion, then check which behaviors are preserved and which are changed by it.
+    #
+    # Booster.add_valid() and Booster.reset_parameter({"objective": ...}) are intentionally not called
+    # on the converted Booster... they need training state it doesn't have, and crash the process.
+    X = rng_fixed_seed.normal(size=(300, 3))
+    y = X[:, 0] + rng_fixed_seed.normal(scale=0.5, size=300)
+    X_valid = X[200:]
+    early_stopping_round = 3
+    params = {
+        "deterministic": True,
+        "early_stopping_round": early_stopping_round,
+        "force_row_wise": True,
+        "learning_rate": 0.5,
+        "metric": ["l2", "l1"],
+        "min_data_in_leaf": 5,
+        "num_leaves": 15,
+        "objective": "regression",
+        "seed": 1,
+        "verbose": -1,
+    }
+
+    def _train(**kwargs):
+        dtrain = lgb.Dataset(X[:200], label=y[:200], free_raw_data=False)
+        dvalid = dtrain.create_valid(X_valid, label=y[200:])
+        bst = lgb.train(
+            params,
+            dtrain,
+            num_boost_round=50,
+            valid_sets=[dtrain, dvalid],
+            valid_names=["train", "valid"],
+            **kwargs,
+        )
+        return bst, dtrain, dvalid
+
+    before, dtrain_before, dvalid_before = _train(keep_training_booster=True)
+    # not passing keep_training_booster, to also test that its default is False
+    after, dtrain_after, dvalid_after = _train()
+    assert type(before) is lgb.Booster
+    assert type(after) is lgb.Booster
+
+    # --- preserved: training results, metadata, and the model up to the best iteration --- #
+    best_iteration = after.best_iteration
+    assert best_iteration > 0
+    assert before.best_iteration == best_iteration
+    assert list(after.best_score) == ["train", "valid"]
+    assert list(after.best_score["valid"]) == ["l2", "l1"]
+    for dataset_name, scores in before.best_score.items():
+        assert after.best_score[dataset_name] == pytest.approx(scores)
+    assert after.params == before.params
+    assert after.params["early_stopping_round"] == early_stopping_round
+    assert after.pandas_categorical == before.pandas_categorical
+    assert after.feature_name() == before.feature_name() == ["Column_0", "Column_1", "Column_2"]
+    assert after.num_feature() == before.num_feature() == 3
+    assert after.num_model_per_iteration() == before.num_model_per_iteration() == 1
+    assert after.model_to_string() == before.model_to_string()
+    np.testing.assert_allclose(after.predict(X_valid), before.predict(X_valid))
+    np_assert_array_equal(after.feature_importance("split"), before.feature_importance("split"), strict=True)
+    # gains are written to the model string with reduced precision
+    np.testing.assert_allclose(after.feature_importance("gain"), before.feature_importance("gain"), rtol=1e-4)
+
+    # --- changed: iterations after the best one are dropped --- #
+    assert before.current_iteration() == before.num_trees() == best_iteration + early_stopping_round
+    assert after.current_iteration() == after.num_trees() == best_iteration
+    np.testing.assert_allclose(
+        after.predict(X_valid, num_iteration=-1),
+        before.predict(X_valid, num_iteration=best_iteration),
+    )
+    assert not np.allclose(after.predict(X_valid, num_iteration=-1), before.predict(X_valid, num_iteration=-1))
+
+    # both can be used for continued training, starting from all of the iterations they hold
+    params_continued = {**params, "early_stopping_round": 0}
+    for bst in (before, after):
+        bst_continued = lgb.train(params_continued, lgb.Dataset(X, label=y), num_boost_round=2, init_model=bst)
+        assert bst_continued.current_iteration() == bst.current_iteration() + 2
+
+    # --- changed: references to Datasets are dropped --- #
+    assert before.train_set is dtrain_before
+    assert len(before.valid_sets) == 1
+    assert before.valid_sets[0] is dvalid_before
+    assert not hasattr(after, "train_set")
+    assert not hasattr(after, "valid_sets")
+
+    # --- changed: evaluation on Datasets is not possible --- #
+    expected_metrics = ["l2", "l1"]
+    assert [(res.dataset_name, res.metric_name) for res in before.eval_train()] == [
+        ("train", metric) for metric in expected_metrics
+    ]
+    assert [(res.dataset_name, res.metric_name) for res in before.eval_valid()] == [
+        ("valid", metric) for metric in expected_metrics
+    ]
+    assert [res.metric_name for res in before.eval(dvalid_before, "other")] == expected_metrics
+
+    with pytest.raises(ValueError, match="Data_idx should be smaller than number of dataset"):
+        after.eval_train()
+    # does not raise an error, there just aren't any validation sets to evaluate on
+    assert after.eval_valid() == []
+    with pytest.raises(AttributeError, match="has no attribute 'train_set'"):
+        after.eval(dvalid_after, "other")
+
+    # --- changed: training cannot be resumed or rolled back --- #
+    num_iterations_before = before.current_iteration()
+    before.update()
+    assert before.current_iteration() == num_iterations_before + 1
+    before.rollback_one_iter()
+    assert before.current_iteration() == num_iterations_before
+    before.update(fobj=mse_obj)
+    assert before.current_iteration() == num_iterations_before + 1
+
+    model_str = after.model_to_string()
+    for update_kwargs in ({}, {"train_set": dtrain_after}, {"fobj": mse_obj}):
+        with pytest.raises(AttributeError, match="has no attribute 'train_set'"):
+            after.update(**update_kwargs)
+    # does not raise an error, but also does not remove any trees
+    after.rollback_one_iter()
+    assert after.current_iteration() == best_iteration
+    # none of the failed attempts above should have modified the model
+    assert after.model_to_string() == model_str
+
+
 @pytest.mark.skipif(psutil.virtual_memory().available / 1024 / 1024 / 1024 < 3, reason="not enough RAM")
 def test_model_size():
     X, y = make_synthetic_regression()
