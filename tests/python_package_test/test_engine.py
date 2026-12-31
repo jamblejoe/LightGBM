@@ -1695,16 +1695,21 @@ def test_save_load_copy_pickle(tmp_path):
         assert ret_origin == pytest.approx(ret)
 
 
-def test_train_returns_booster_without_training_state_by_default(rng_fixed_seed):
+def test_train_returns_booster_without_training_state_by_default(rng_fixed_seed, tmp_path):
     # With keep_training_booster=False (the default), train() returns a Booster that has been
     # round-tripped through a model string and no longer references any Datasets.
     #
     # This trains the same model with keep_training_booster=True ("before" that round trip) and with
-    # the default ("after"), and checks what the round trip does to everything observable through the
-    # public API. Each observation is either preserved, changed, or lost.
+    # the default ("after"), and checks what the round trip does to the public methods and attributes
+    # of the Booster. Each of them is either preserved, changed, or lost.
     #
-    # Booster.add_valid() and some uses of Booster.reset_parameter() are intentionally not called
-    # on "after"... they need training state it doesn't have, and crash the process.
+    # Intentionally not covered:
+    #   * add_valid(), reset_parameter(): on "after", add_valid() and some uses of reset_parameter()
+    #     (e.g. changing "objective") segfault, which would kill the whole pytest process.
+    #     Checks for these should be added once that is fixed.
+    #     See https://github.com/lightgbm-org/LightGBM/issues/7625.
+    #   * free_dataset(), model_from_string(): these are what the round trip itself consists of
+    #   * set_network(), free_network(), set_train_data_name(): only configure future training or evaluation
     X = rng_fixed_seed.normal(size=(300, 3))
     y = (X[:, 0] + rng_fixed_seed.normal(scale=0.5, size=300) > 0).astype(np.float64)
     X_valid = X[200:]
@@ -1743,17 +1748,32 @@ def test_train_returns_booster_without_training_state_by_default(rng_fixed_seed)
     best_iteration = before.best_iteration
     assert best_iteration > 0
 
+    def _saved_model(bst):
+        model_file = tmp_path / "model.txt"
+        bst.save_model(model_file)
+        return model_file.read_text()
+
+    def _dumped_model_without_trees(bst):
+        # the trees are compared below, via trees_to_dataframe()
+        return {k: v for k, v in bst.dump_model().items() if k != "tree_info"}
+
     # --- 1. preserved: same result before and after --- #
     preserved = {
         "type": type,
         "best_iteration": lambda bst: bst.best_iteration,
         "params": lambda bst: bst.params,
+        "name_valid_sets": lambda bst: bst.name_valid_sets,
+        "train_set_version": lambda bst: bst.train_set_version,
         "pandas_categorical": lambda bst: bst.pandas_categorical,
         "feature_name": lambda bst: bst.feature_name(),
         "num_feature": lambda bst: bst.num_feature(),
         "num_model_per_iteration": lambda bst: bst.num_model_per_iteration(),
         # by default, only includes iterations up to the best one
         "model_to_string": lambda bst: bst.model_to_string(),
+        "save_model": _saved_model,
+        "dump_model": _dumped_model_without_trees,
+        "pickle (model)": lambda bst: pickle_and_unpickle_object(bst, serializer="pickle").model_to_string(),
+        "pickle (best_iteration)": lambda bst: pickle_and_unpickle_object(bst, serializer="pickle").best_iteration,
     }
     for name, observe in preserved.items():
         assert observe(after) == observe(before), f"'{name}' was not preserved"
@@ -1761,12 +1781,21 @@ def test_train_returns_booster_without_training_state_by_default(rng_fixed_seed)
     preserved_arrays = {
         "predict": lambda bst: bst.predict(X_valid),
         "predict(raw_score)": lambda bst: bst.predict(X_valid, raw_score=True),
+        "predict(pred_leaf)": lambda bst: bst.predict(X_valid, pred_leaf=True),
+        "predict(pred_contrib)": lambda bst: bst.predict(X_valid, pred_contrib=True),
+        "get_leaf_output": lambda bst: bst.get_leaf_output(tree_id=0, leaf_id=1),
+        "get_split_value_histogram (counts)": lambda bst: bst.get_split_value_histogram(0)[0],
+        "get_split_value_histogram (bin edges)": lambda bst: bst.get_split_value_histogram(0)[1],
         "feature_importance(split)": lambda bst: bst.feature_importance("split"),
         # gains are written to the model string with reduced precision
         "feature_importance(gain)": lambda bst: bst.feature_importance("gain"),
     }
     for name, observe in preserved_arrays.items():
         np.testing.assert_allclose(observe(after), observe(before), rtol=1e-4, err_msg=f"'{name}' was not preserved")
+
+    if lgb.compat.PANDAS_INSTALLED:
+        pd = pytest.importorskip("pandas")
+        pd.testing.assert_frame_equal(after.trees_to_dataframe(), before.trees_to_dataframe(), rtol=1e-4)
 
     # approximate, because summing up metrics in multiple threads is not exactly reproducible
     assert list(after.best_score) == ["train", "valid"]
@@ -1786,6 +1815,18 @@ def test_train_returns_booster_without_training_state_by_default(rng_fixed_seed)
         before.predict(X_valid, num_iteration=best_iteration),
     )
     assert not np.allclose(after.predict(X_valid, num_iteration=-1), before.predict(X_valid, num_iteration=-1))
+
+    # the bounds of the raw scores are computed from all of the iterations a Booster holds
+    assert before.lower_bound() < after.lower_bound() < after.upper_bound() < before.upper_bound()
+
+    # refitting and copying keep all of the iterations a Booster holds... copying also resets
+    # best_iteration, so a copy of "before" uses more iterations for predictions than "before" itself
+    for bst, expected_iterations in [(before, best_iteration + early_stopping_round), (after, best_iteration)]:
+        assert bst.refit(X, y).current_iteration() == expected_iterations
+        for bst_copy in (copy.copy(bst), copy.deepcopy(bst)):
+            assert bst_copy.current_iteration() == expected_iterations
+            assert bst_copy.best_iteration == -1
+            np.testing.assert_allclose(bst_copy.predict(X_valid), bst.predict(X_valid, num_iteration=-1))
 
     # continued training starts from all of the iterations a Booster holds
     params_continued = {**params, "early_stopping_round": 0}
@@ -1833,6 +1874,15 @@ def test_train_returns_booster_without_training_state_by_default(rng_fixed_seed)
     assert after.current_iteration() == best_iteration
     # none of the failed attempts above should have modified the model
     assert after.model_to_string() == model_str
+
+    # modifying existing trees does not need training state, so it still works on both
+    for bst in (before, after):
+        bst.set_leaf_output(tree_id=0, leaf_id=1, value=0.5)
+        assert bst.get_leaf_output(tree_id=0, leaf_id=1) == 0.5
+        # only changes the order of the trees
+        preds = bst.predict(X_valid, num_iteration=-1)
+        bst.shuffle_models()
+        np.testing.assert_allclose(bst.predict(X_valid, num_iteration=-1), preds)
 
 
 def test_all_expected_params_are_written_out_to_model_text(tmp_path):
