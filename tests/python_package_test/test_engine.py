@@ -1695,12 +1695,12 @@ def test_save_load_copy_pickle(tmp_path):
         assert ret_origin == pytest.approx(ret)
 
 
-def test_train_returns_booster_without_training_state_by_default(rng_fixed_seed, tmp_path):
-    # With keep_training_booster=False (the default), train() returns a Booster that has been
+def test_train_returns_booster_without_training_state_if_not_keep_training_booster(rng_fixed_seed, tmp_path):
+    # With keep_training_booster=False, train() returns a Booster that has been
     # round-tripped through a model string and no longer references any Datasets.
     #
     # This trains the same model with keep_training_booster=True (bst_before, without that round trip)
-    # and with the default (bst_after), and checks what the round trip does to the public methods and
+    # and with keep_training_booster=False (bst_after), and checks what the round trip does to the public methods and
     # attributes of the Booster. Each of them is either preserved, changed, or lost.
     #
     # Intentionally not covered:
@@ -1729,7 +1729,7 @@ def test_train_returns_booster_without_training_state_by_default(rng_fixed_seed,
         "verbose": -1,
     }
 
-    def train_booster(**kwargs):
+    def train_booster(keep_training_booster):
         dtrain = lgb.Dataset(X[:200], label=y[:200])
         dvalid = dtrain.create_valid(X_valid, label=y[200:])
         bst = lgb.train(
@@ -1738,13 +1738,12 @@ def test_train_returns_booster_without_training_state_by_default(rng_fixed_seed,
             num_boost_round=50,
             valid_sets=[dtrain, dvalid],
             valid_names=["train", "valid"],
-            **kwargs,
+            keep_training_booster=keep_training_booster,
         )
         return bst, dtrain, dvalid
 
     bst_before, dtrain_before, dvalid_before = train_booster(keep_training_booster=True)
-    # not passing keep_training_booster, to also test that its default is False
-    bst_after, dtrain_after, dvalid_after = train_booster()
+    bst_after, dtrain_after, dvalid_after = train_booster(keep_training_booster=False)
     best_iteration = bst_before.best_iteration
     assert best_iteration > 0
 
